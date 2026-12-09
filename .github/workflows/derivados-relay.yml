@@ -1,0 +1,85 @@
+name: Derivados Relay (OKX funding/OI → claude-work)
+
+# Modelo wldperp: cómputo público cero-costo, evidencia en el repo privado.
+# Solo datos públicos de mercado (OKX; sondas Binance/Bybit declaradas). Sin API keys. Sin órdenes.
+# INSTALACIÓN: copiar este archivo a EmmanuelDelva/wldperp/.github/workflows/derivados-relay.yml
+#              y el trigger a .github/derivados-trigger.txt (el push del trigger dispara la 1ª corrida).
+#              Requiere el secreto PRIVATE_REPO_TOKEN que wldperp ya tiene (Contents RW solo en claude-work).
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '50 11 * * *'   # 11:50 UTC = 05:50 CDMX, 16 min antes del parte de las 6:06
+  push:
+    branches: [main]
+    paths:
+      - '.github/derivados-trigger.txt'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: derivados-relay
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require private-repository credential
+        shell: bash
+        env:
+          PRIVATE_REPO_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIVATE_REPO_TOKEN" || { echo 'PRIVATE_REPO_TOKEN ausente'; exit 2; }
+
+      - name: Checkout private derivados folder only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: EmmanuelDelva/claude-work
+          ref: main
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: private
+          fetch-depth: 1
+          persist-credentials: true
+          sparse-checkout: |
+            RESULTADOS/08- Trading/derivados
+          sparse-checkout-cone-mode: true
+
+      - name: Run relay (stdlib Python, public endpoints only)
+        id: relay
+        shell: bash
+        working-directory: private
+        run: |
+          set -euo pipefail
+          OUT="RESULTADOS/08- Trading/derivados"
+          python3 "$OUT/relay/fetch_derivados.py" "$OUT" | tee /tmp/relay-summary.txt
+
+      - name: Write snapshot back to private main (retry on race)
+        shell: bash
+        working-directory: private
+        run: |
+          set -euo pipefail
+          git config user.name 'derivados-relay'
+          git config user.email 'derivados-relay@users.noreply.github.com'
+          git add --sparse -f "RESULTADOS/08- Trading/derivados/"
+          if git diff --cached --quiet; then echo 'Sin cambios'; exit 0; fi
+          git commit -m "relay(derivados): snapshot $(date -u +%Y-%m-%dT%H:%MZ) run ${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}" -m "$(cat /tmp/relay-summary.txt)"
+          for i in 1 2 3 4; do
+            if git push origin HEAD:main; then echo 'push OK'; exit 0; fi
+            echo "push rechazado (intento $i) — rebase sobre main"
+            git fetch --depth=1 origin main
+            git rebase origin/main || { git rebase --abort; sleep 5; }
+            sleep $((i*5))
+          done
+          echo 'FAIL: no se pudo escribir el snapshot tras 4 intentos'; exit 1
+
+      - name: Public summary (no market data printed beyond coverage)
+        if: always()
+        shell: bash
+        run: |
+          echo 'Relay de derivados ejecutado. Cobertura:'
+          cat /tmp/relay-summary.txt 2>/dev/null || echo 'sin resumen (fallo temprano)'
+          echo 'Sin credenciales de exchange, sin señales, sin código privado publicado.'
